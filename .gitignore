@@ -1,0 +1,5 @@
+data/raw/
+models/
+__pycache__/
+*.pkl
+.ipynb_checkpoints/
