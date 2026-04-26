@@ -7,8 +7,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import os, sys
 
-sys.path.insert(0, r"D:\kota_delivery_time")
-from config import *
+
 
 st.set_page_config(
     page_title="Kota Food Delivery Analyzer",
@@ -18,11 +17,11 @@ st.set_page_config(
 
 @st.cache_data
 def load_data():
-    return pd.read_csv(FEATURES_FILE)
+    return pd.read_csv("data/processed/kota_features.csv")
 
 @st.cache_resource
 def load_model():
-    with open(MODEL_FILE, "rb") as f:
+    with open("models/xgboost_model.pkl", "rb") as f:
         return pickle.load(f)
 
 df = load_data()
@@ -147,7 +146,7 @@ with c4:
 # ── Row 3: Folium map ─────────────────────────────────
 st.divider()
 st.subheader("🗺️ Kota Delivery Delay Heatmap")
-with open(HEATMAP_FILE, "r", encoding="utf-8") as f:
+with open("outputs/kota_heatmap.html", "r", encoding="utf-8") as f:
     map_html = f.read()
 st.components.v1.html(map_html, height=500)
 
