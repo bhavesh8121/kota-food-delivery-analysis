@@ -6,7 +6,12 @@ import pickle
 import plotly.express as px
 import plotly.graph_objects as go
 import os, sys
+import folium
+from folium.plugins import HeatMap, Fullscreen, MiniMap
+from branca.colormap import LinearColormap
 
+
+openrouter_api_key = st.secrets.get("OPENROUTER_API_KEY", os.getenv("OPENROUTER_API_KEY"))
 
 
 st.set_page_config(
@@ -143,12 +148,139 @@ with c4:
     summary["Max Delay"] = summary["Max Delay"].round(1)
     st.dataframe(summary, use_container_width=True, height=350)
 
-# ── Row 3: Folium map ─────────────────────────────────
+# ── Row 3: Interactive Folium map ─────────────────────
 st.divider()
-st.subheader("🗺️ Kota Delivery Delay Heatmap")
-with open("outputs/kota_heatmap.html", "r", encoding="utf-8") as f:
-    map_html = f.read()
-st.components.v1.html(map_html, height=500)
+st.subheader("🗺️ Kota Delivery Delay Map")
+
+map_col, rank_col = st.columns([3, 1])
+
+with rank_col:
+    zone_stats = df.groupby("Delivery_zone").agg(
+        avg_delay=("Time_taken(min)", "mean"),
+        orders=("Time_taken(min)", "count")
+    ).reset_index().sort_values("avg_delay")
+    st.markdown("**Fastest delivery zones**")
+    for rank, row in enumerate(zone_stats.itertuples(index=False), start=1):
+        st.caption(f"{rank}. {row.Delivery_zone.replace('_', ' ')} — {row.avg_delay:.1f} min")
+
+with map_col:
+    zone_choice = st.selectbox(
+        "Focus map on",
+        ["All zones"] + sorted(df["Delivery_zone"].dropna().unique().tolist()),
+        key="map_zone_choice",
+        label_visibility="collapsed"
+    )
+
+    @st.cache_data(show_spinner=False)
+    def build_delivery_map(data, focus_zone):
+        zone_summary = data.groupby("Delivery_zone").agg(
+            lat=("Delivery_location_latitude", "mean"),
+            lon=("Delivery_location_longitude", "mean"),
+            avg_delay=("Time_taken(min)", "mean"),
+            orders=("Time_taken(min)", "count")
+        ).reset_index()
+
+        center_lat = data["Delivery_location_latitude"].mean()
+        center_lon = data["Delivery_location_longitude"].mean()
+        zoom = 12
+        if focus_zone != "All zones":
+            focused = zone_summary[zone_summary["Delivery_zone"] == focus_zone]
+            if not focused.empty:
+                center_lat = float(focused.iloc[0]["lat"])
+                center_lon = float(focused.iloc[0]["lon"])
+                zoom = 14
+
+        kota_map = folium.Map(
+            location=[center_lat, center_lon],
+            zoom_start=zoom,
+            tiles="OpenStreetMap",
+            control_scale=True
+        )
+
+        title_html = '''
+        <div style="position: fixed; top: 15px; left: 50px; z-index: 9999;
+                    background: rgba(255,255,255,0.94); border-radius: 10px;
+                    padding: 10px 14px; box-shadow: 0 2px 12px rgba(0,0,0,.18);
+                    font-family: Arial;">
+          <b>Average delivery delay</b><br><span style="font-size:12px;color:#555">Circle size = order volume</span>
+        </div>
+        '''
+        kota_map.get_root().html.add_child(folium.Element(title_html))
+
+        colors = LinearColormap(["#2ca25f", "#feb24c", "#e31a1c"],
+                                vmin=zone_summary["avg_delay"].min(),
+                                vmax=zone_summary["avg_delay"].max(),
+                                caption="Average delay (minutes)")
+        colors.add_to(kota_map)
+
+        zone_hour = data.groupby(["Delivery_zone", "Order_Hour"])["Time_taken(min)"].mean().reset_index()
+        heat_data = data[["Delivery_location_latitude", "Delivery_location_longitude", "Time_taken(min)"]]
+        heat_data = heat_data.dropna().sample(min(3500, len(heat_data)), random_state=42)
+        HeatMap(
+            heat_data.values.tolist(),
+            min_opacity=0.15,
+            radius=16,
+            blur=22,
+            max_zoom=13,
+            gradient={0.2: "#2c7fb8", 0.5: "#41ab5d", 0.75: "#feb24c", 1.0: "#e31a1c"}
+        ).add_to(kota_map)
+
+        for row in zone_summary.itertuples(index=False):
+            if focus_zone != "All zones" and row.Delivery_zone != focus_zone:
+                continue
+
+            zone_hours = zone_hour[zone_hour["Delivery_zone"] == row.Delivery_zone]
+            if zone_hours.empty:
+                best_hour, worst_hour = "—", "—"
+                best_delay, worst_delay = 0, 0
+            else:
+                best_row = zone_hours.loc[zone_hours["Time_taken(min)"].idxmin()]
+                worst_row = zone_hours.loc[zone_hours["Time_taken(min)"].idxmax()]
+                best_hour = f"{int(best_row['Order_Hour']):02d}:00"
+                worst_hour = f"{int(worst_row['Order_Hour']):02d}:00"
+                best_delay = float(best_row["Time_taken(min)"])
+                worst_delay = float(worst_row["Time_taken(min)"])
+
+            zone_name = row.Delivery_zone.replace("_", " ")
+            popup = folium.Popup(f"""
+                <div style='font-family:Arial;min-width:190px'>
+                  <h4 style='margin-bottom:6px'>{zone_name}</h4>
+                  <b>Avg delay:</b> {row.avg_delay:.1f} minutes<br>
+                  <b>Orders:</b> {int(row.orders):,}<br>
+                  <b>Best time:</b> {best_hour} ({best_delay:.1f} min)<br>
+                  <b>Worst time:</b> {worst_hour} ({worst_delay:.1f} min)
+                </div>
+            """, max_width=260)
+
+            radius = 12 + min(18, row.orders / data["Delivery_zone"].value_counts().max() * 18)
+            folium.CircleMarker(
+                location=[row.lat, row.lon],
+                radius=radius,
+                color="#ffffff",
+                weight=2,
+                fill=True,
+                fill_color=colors(row.avg_delay),
+                fill_opacity=0.92,
+                popup=popup,
+                tooltip=f"<b>{zone_name}</b>: {row.avg_delay:.1f} min average"
+            ).add_to(kota_map)
+
+        folium.TileLayer("OpenStreetMap", name="Street map").add_to(kota_map)
+        folium.TileLayer(
+            tiles="https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
+            attr="&copy; OpenStreetMap &copy; CARTO",
+            name="Light map",
+            subdomains="abcd",
+            max_zoom=20
+        ).add_to(kota_map)
+        folium.LayerControl(collapsed=False).add_to(kota_map)
+        Fullscreen(position="topright").add_to(kota_map)
+        MiniMap(toggle_display=True, position="bottomleft").add_to(kota_map)
+
+        return kota_map._repr_html_()
+
+    map_html = build_delivery_map(df, zone_choice)
+    st.components.v1.html(map_html, height=540, scrolling=False)
 
 st.divider()
 st.caption("Built by a CS student from Kota | Data: Kaggle + Kota zone mapping | Model: XGBoost RMSE 4.67 min")
